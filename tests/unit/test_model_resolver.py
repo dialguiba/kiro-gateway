@@ -717,23 +717,84 @@ class TestModelResolverResolve:
         print(f"Comparing is_verified: Expected True, Got {result.is_verified}")
         assert result.is_verified is True
     
-    def test_resolve_passthrough_for_unknown(self, model_resolver):
+    def test_resolve_passthrough_for_unknown_family(self, model_resolver):
         """
-        What it does: Passthrough for unknown model.
-        Goal: Check Layer 4 (Pass-through).
+        What it does: Passthrough for model whose family we can't detect.
+        Goal: Check Layer 4 (Pass-through) kicks in only when family-based
+        fallback can't help (no haiku/sonnet/opus in name).
         """
-        print("Action: Resolving 'claude-haiku-4-6' (does not exist)...")
-        result = model_resolver.resolve("claude-haiku-4-6")
-        
+        print("Action: Resolving 'gpt-4' (non-Claude model)...")
+        result = model_resolver.resolve("gpt-4")
+
         print(f"Check result: {result}")
-        print(f"Comparing internal_id: Expected 'claude-haiku-4.6', Got '{result.internal_id}'")
-        assert result.internal_id == "claude-haiku-4.6"
-        
+        print(f"Comparing internal_id: Expected 'gpt-4', Got '{result.internal_id}'")
+        assert result.internal_id == "gpt-4"
+
         print(f"Comparing source: Expected 'passthrough', Got '{result.source}'")
         assert result.source == "passthrough"
-        
+
         print(f"Comparing is_verified: Expected False, Got {result.is_verified}")
         assert result.is_verified is False
+
+    def test_resolve_family_fallback_for_newer_version(self, model_resolver):
+        """
+        What it does: Falls back to latest in family when version is newer than cache.
+        Goal: Check Layer 3.5 (Family-based auto-fallback).
+        Scenario: Client sends claude-opus-4-7 but cache only has 4.5.
+        """
+        print("Action: Resolving 'claude-opus-4-7' (newer than cache)...")
+        result = model_resolver.resolve("claude-opus-4-7")
+
+        print(f"Check result: {result}")
+        print(f"Comparing internal_id: Expected 'claude-opus-4.5', Got '{result.internal_id}'")
+        assert result.internal_id == "claude-opus-4.5"
+
+        print(f"Comparing source: Expected 'family_fallback', Got '{result.source}'")
+        assert result.source == "family_fallback"
+
+        print(f"Comparing is_verified: Expected True, Got {result.is_verified}")
+        assert result.is_verified is True
+
+        print(f"Comparing normalized: Expected 'claude-opus-4.7', Got '{result.normalized}'")
+        assert result.normalized == "claude-opus-4.7"
+
+    def test_resolve_family_fallback_picks_highest_version(self, model_resolver):
+        """
+        What it does: Picks highest-version model in family, not just any match.
+        Goal: Ensure 4.5 wins over 4 for sonnet when both are in cache.
+        """
+        print("Action: Resolving 'claude-sonnet-4-9' (higher than anything in cache)...")
+        result = model_resolver.resolve("claude-sonnet-4-9")
+
+        print(f"Comparing internal_id: Expected 'claude-sonnet-4.5', Got '{result.internal_id}'")
+        assert result.internal_id == "claude-sonnet-4.5"
+        assert result.source == "family_fallback"
+
+    def test_resolve_family_fallback_empty_cache_passthrough(self, empty_model_cache):
+        """
+        What it does: With empty cache, fallback returns nothing and passthrough kicks in.
+        Goal: Ensure family_fallback doesn't crash when cache has no models.
+        """
+        resolver = ModelResolver(cache=empty_model_cache, hidden_models={})
+        print("Action: Resolving 'claude-opus-4-7' with empty cache...")
+        result = resolver.resolve("claude-opus-4-7")
+
+        print(f"Comparing source: Expected 'passthrough', Got '{result.source}'")
+        assert result.source == "passthrough"
+        assert result.internal_id == "claude-opus-4.7"
+        assert result.is_verified is False
+
+    def test_resolve_exact_match_takes_precedence_over_fallback(self, model_resolver):
+        """
+        What it does: When exact model is in cache, don't trigger fallback.
+        Goal: Ensure Layer 2 (cache) still wins over Layer 3.5 (family fallback).
+        """
+        print("Action: Resolving 'claude-opus-4-5' (exact match in cache)...")
+        result = model_resolver.resolve("claude-opus-4-5")
+
+        print(f"Comparing source: Expected 'cache', Got '{result.source}'")
+        assert result.source == "cache"
+        assert result.internal_id == "claude-opus-4.5"
     
     def test_resolve_normalizes_before_lookup(self, model_resolver):
         """
@@ -1391,24 +1452,43 @@ class TestModelAliasSystemEdgeCases:
     
     def test_alias_to_non_existent_model(self, mock_model_cache):
         """
-        What it does: Alias pointing to non-existent model.
+        What it does: Alias pointing to non-existent model without detectable family.
         Purpose: Ensure passthrough works for aliased non-existent models.
+        Note: Uses non-Claude target so family-based fallback (Layer 3.5) doesn't
+        apply and we exercise Layer 4 (passthrough) as originally intended.
         """
         print("Setup: Creating resolver with alias to non-existent model...")
-        aliases = {"future-model": "claude-haiku-5.0"}
+        aliases = {"future-model": "some-unknown-model-xyz"}
         resolver = ModelResolver(cache=mock_model_cache, aliases=aliases)
-        
+
         print("Action: Resolving 'future-model'...")
         result = resolver.resolve("future-model")
-        
-        print(f"Comparing internal_id: Expected 'claude-haiku-5.0', Got '{result.internal_id}'")
-        assert result.internal_id == "claude-haiku-5.0"
-        
+
+        print(f"Comparing internal_id: Expected 'some-unknown-model-xyz', Got '{result.internal_id}'")
+        assert result.internal_id == "some-unknown-model-xyz"
+
         print(f"Comparing source: Expected 'passthrough', Got '{result.source}'")
         assert result.source == "passthrough"
-        
+
         print(f"Comparing is_verified: Expected False, Got {result.is_verified}")
         assert result.is_verified is False
+
+    def test_alias_to_newer_claude_model_uses_family_fallback(self, mock_model_cache):
+        """
+        What it does: Alias pointing to a newer Claude model than Kiro supports.
+        Purpose: Ensure family-based fallback applies even through alias layer.
+        """
+        print("Setup: Creating resolver with alias to future Claude model...")
+        aliases = {"future-haiku": "claude-haiku-5.0"}
+        resolver = ModelResolver(cache=mock_model_cache, aliases=aliases)
+
+        print("Action: Resolving 'future-haiku'...")
+        result = resolver.resolve("future-haiku")
+
+        print(f"Comparing internal_id: Expected 'claude-haiku-4.5', Got '{result.internal_id}'")
+        assert result.internal_id == "claude-haiku-4.5"
+        assert result.source == "family_fallback"
+        assert result.is_verified is True
     
     def test_alias_to_hidden_model(self, mock_model_cache):
         """

@@ -20,10 +20,11 @@
 """
 Dynamic Model Resolution System for Kiro Gateway.
 
-Implements a 4-layer resolution pipeline:
+Implements a 5-layer resolution pipeline:
 1. Normalize Name - Convert client formats to Kiro format (dashes→dots, strip dates)
 2. Check Dynamic Cache - Models from /ListAvailableModels API
 3. Check Hidden Models - Manual config for undocumented models
+3.5. Family-based Auto-fallback - Latest model in same family when exact version missing
 4. Pass-through - Unknown models sent to Kiro (let Kiro decide)
 
 Key Principle: We are a gateway, not a gatekeeper. Kiro API is the final arbiter.
@@ -48,10 +49,10 @@ class ModelResolution:
     
     Attributes:
         internal_id: ID to send to Kiro API
-        source: Resolution source - "cache", "hidden", or "passthrough"
+        source: Resolution source - "cache", "hidden", "family_fallback", or "passthrough"
         original_request: What client originally sent
         normalized: Model name after normalization
-        is_verified: True if found in cache/hidden, False if passthrough
+        is_verified: True if found in cache/hidden/family_fallback, False if passthrough
     """
     internal_id: str
     source: str
@@ -229,6 +230,7 @@ class ModelResolver:
     1. Normalize name (dashes→dots, strip dates)
     2. Check dynamic cache (from /ListAvailableModels)
     3. Check hidden models (manual config)
+    3.5. Family-based auto-fallback (latest model in same family)
     4. Pass-through (let Kiro decide)
     
     Attributes:
@@ -323,6 +325,27 @@ class ModelResolver:
                 is_verified=True
             )
         
+        # Layer 3.5: Family-based auto-fallback
+        # If the client requested a newer version than Kiro currently supports
+        # (e.g. claude-opus-4.7 while cache has 4.5), try the latest available
+        # model in the same family before blind passthrough. This keeps sessions
+        # alive across client updates that ship new model IDs faster than Kiro.
+        family = extract_model_family(normalized)
+        if family:
+            fallback = self._find_latest_in_family(family)
+            if fallback and fallback != normalized:
+                logger.info(
+                    f"Model '{normalized}' not available, falling back to "
+                    f"latest '{family}': '{fallback}'"
+                )
+                return ModelResolution(
+                    internal_id=fallback,
+                    source="family_fallback",
+                    original_request=external_model,
+                    normalized=normalized,
+                    is_verified=True,
+                )
+
         # Layer 4: Pass-through - let Kiro decide!
         # We don't know all models, Kiro might have hidden ones
         logger.info(
@@ -336,6 +359,39 @@ class ModelResolver:
             normalized=normalized,
             is_verified=False  # Not verified locally, Kiro will judge
         )
+
+    def _find_latest_in_family(self, family: str) -> Optional[str]:
+        """
+        Find the latest available model in a family from the dynamic cache.
+
+        Parses versions from model IDs like ``claude-opus-4.5`` and returns the
+        one with the highest (major, minor) pair. Used by the family-based
+        auto-fallback in :meth:`resolve` to recover from client requests that
+        target a newer version than Kiro currently advertises.
+
+        Args:
+            family: Model family ('haiku', 'sonnet', 'opus').
+
+        Returns:
+            Latest model ID from that family, or None if none found.
+        """
+        candidates = []
+        for model_id in self.cache.get_all_model_ids():
+            if family.lower() not in model_id.lower():
+                continue
+            m = re.search(r'(\d+)\.(\d+)|(\d+)$', model_id)
+            if not m:
+                continue
+            if m.group(1):
+                major, minor = int(m.group(1)), int(m.group(2))
+            else:
+                major, minor = int(m.group(3)), 0
+            candidates.append((major, minor, model_id))
+
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        return candidates[0][2]
     
     def get_available_models(self) -> List[str]:
         """
