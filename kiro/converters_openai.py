@@ -29,7 +29,10 @@ Contains functions for:
 - Building Kiro payload from OpenAI requests
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from kiro.cache import ModelInfoCache
 
 from loguru import logger
 
@@ -299,7 +302,8 @@ def convert_openai_tools_to_unified(tools: Optional[List[Tool]]) -> Optional[Lis
 def build_kiro_payload(
     request_data: ChatCompletionRequest,
     conversation_id: str,
-    profile_arn: str
+    profile_arn: str,
+    model_cache: "Optional[ModelInfoCache]" = None,
 ) -> dict:
     """
     Builds complete payload for Kiro API from OpenAI request.
@@ -324,9 +328,9 @@ def build_kiro_payload(
     # Convert tools to unified format
     unified_tools = convert_openai_tools_to_unified(request_data.tools)
     
-    # Get model ID for Kiro API (normalizes + resolves hidden models)
-    # Pass-through principle: we normalize and send to Kiro, Kiro decides if valid
-    model_id = get_model_id_for_kiro(request_data.model, HIDDEN_MODELS)
+    # Get model ID for Kiro API (normalizes + resolves hidden models + optional
+    # family-based auto-fallback when model_cache is provided).
+    model_id = get_model_id_for_kiro(request_data.model, HIDDEN_MODELS, cache=model_cache)
     
     logger.debug(
         f"Converting OpenAI request: model={request_data.model} -> {model_id}, "

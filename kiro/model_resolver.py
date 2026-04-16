@@ -163,23 +163,68 @@ def normalize_model_name(name: str) -> str:
     return name
 
 
-def get_model_id_for_kiro(model_name: str, hidden_models: Dict[str, str]) -> str:
+def _find_latest_in_family_from_cache(cache: "ModelInfoCache", family: str) -> Optional[str]:
+    """
+    Module-level helper that mirrors ModelResolver._find_latest_in_family.
+
+    Extracted so get_model_id_for_kiro can apply family-based auto-fallback
+    without requiring callers to build a full ModelResolver instance.
+
+    Args:
+        cache: ModelInfoCache with populated models.
+        family: Model family ('haiku', 'sonnet', 'opus').
+
+    Returns:
+        Latest model ID in that family, or None if none found.
+    """
+    candidates = []
+    for model_id in cache.get_all_model_ids():
+        if family.lower() not in model_id.lower():
+            continue
+        m = re.search(r'(\d+)\.(\d+)|(\d+)$', model_id)
+        if not m:
+            continue
+        if m.group(1):
+            major, minor = int(m.group(1)), int(m.group(2))
+        else:
+            major, minor = int(m.group(3)), 0
+        candidates.append((major, minor, model_id))
+
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][2]
+
+
+def get_model_id_for_kiro(
+    model_name: str,
+    hidden_models: Dict[str, str],
+    cache: "Optional[ModelInfoCache]" = None,
+) -> str:
     """
     Get the model ID to send to Kiro API.
-    
-    This is a simple helper for converters that don't have access to the full
-    ModelResolver. It normalizes the name and checks hidden models.
-    
-    For hidden models (like claude-3.7-sonnet), returns the internal Kiro ID.
-    For regular models, returns the normalized name.
-    
+
+    Lightweight alternative to :class:`ModelResolver` for converters that don't
+    hold a resolver instance. Applies, in order:
+
+    1. Normalization (dashes→dots, strip dates).
+    2. Hidden models mapping (e.g. ``claude-3.7-sonnet`` → internal ID).
+    3. Family-based auto-fallback (if ``cache`` is provided): when the
+       normalized model is not in the cache, find the latest available model
+       in the same family and use it. This prevents 400 INVALID_MODEL_ID when
+       a client ships a model version newer than Kiro advertises.
+    4. Passthrough (return normalized name as-is).
+
     Args:
-        model_name: External model name from client
-        hidden_models: Dict mapping display names to internal Kiro IDs
-    
+        model_name: External model name from client.
+        hidden_models: Dict mapping display names to internal Kiro IDs.
+        cache: Optional ModelInfoCache used for family-based auto-fallback.
+               When None, the function skips the fallback and preserves the
+               pre-existing passthrough behavior.
+
     Returns:
-        Model ID to send to Kiro API
-    
+        Model ID to send to Kiro API.
+
     Examples:
         >>> get_model_id_for_kiro("claude-haiku-4-5-20251001", {})
         'claude-haiku-4.5'
@@ -189,7 +234,22 @@ def get_model_id_for_kiro(model_name: str, hidden_models: Dict[str, str]) -> str
         'CLAUDE_3_7_SONNET_20250219_V1_0'
     """
     normalized = normalize_model_name(model_name)
-    return hidden_models.get(normalized, normalized)
+
+    if normalized in hidden_models:
+        return hidden_models[normalized]
+
+    if cache is not None and not cache.is_valid_model(normalized):
+        family = extract_model_family(normalized)
+        if family:
+            fallback = _find_latest_in_family_from_cache(cache, family)
+            if fallback and fallback != normalized:
+                logger.info(
+                    f"Model '{normalized}' not available, falling back to "
+                    f"latest '{family}': '{fallback}'"
+                )
+                return fallback
+
+    return normalized
 
 
 def extract_model_family(model_name: str) -> Optional[str]:
@@ -364,10 +424,9 @@ class ModelResolver:
         """
         Find the latest available model in a family from the dynamic cache.
 
-        Parses versions from model IDs like ``claude-opus-4.5`` and returns the
-        one with the highest (major, minor) pair. Used by the family-based
-        auto-fallback in :meth:`resolve` to recover from client requests that
-        target a newer version than Kiro currently advertises.
+        Thin wrapper around :func:`_find_latest_in_family_from_cache` kept on
+        the class for parity with the module-level helper used by
+        :func:`get_model_id_for_kiro`.
 
         Args:
             family: Model family ('haiku', 'sonnet', 'opus').
@@ -375,23 +434,7 @@ class ModelResolver:
         Returns:
             Latest model ID from that family, or None if none found.
         """
-        candidates = []
-        for model_id in self.cache.get_all_model_ids():
-            if family.lower() not in model_id.lower():
-                continue
-            m = re.search(r'(\d+)\.(\d+)|(\d+)$', model_id)
-            if not m:
-                continue
-            if m.group(1):
-                major, minor = int(m.group(1)), int(m.group(2))
-            else:
-                major, minor = int(m.group(3)), 0
-            candidates.append((major, minor, model_id))
-
-        if not candidates:
-            return None
-        candidates.sort(reverse=True)
-        return candidates[0][2]
+        return _find_latest_in_family_from_cache(self.cache, family)
     
     def get_available_models(self) -> List[str]:
         """

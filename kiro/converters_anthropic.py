@@ -24,12 +24,15 @@ This module is an adapter layer that converts Anthropic-specific formats
 to the unified format used by converters_core.py.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from loguru import logger
 
 from kiro.config import HIDDEN_MODELS
 from kiro.model_resolver import get_model_id_for_kiro
+
+if TYPE_CHECKING:
+    from kiro.cache import ModelInfoCache
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicMessage,
@@ -370,7 +373,10 @@ def convert_anthropic_tools(
 
 
 def anthropic_to_kiro(
-    request: AnthropicMessagesRequest, conversation_id: str, profile_arn: str
+    request: AnthropicMessagesRequest,
+    conversation_id: str,
+    profile_arn: str,
+    model_cache: "Optional[ModelInfoCache]" = None,
 ) -> dict:
     """
     Converts Anthropic Messages API request to Kiro API payload.
@@ -403,9 +409,11 @@ def anthropic_to_kiro(
     # It can be a string or list of content blocks (for prompt caching)
     system_prompt = extract_system_prompt(request.system)
 
-    # Get model ID for Kiro API (normalizes + resolves hidden models)
-    # Pass-through principle: we normalize and send to Kiro, Kiro decides if valid
-    model_id = get_model_id_for_kiro(request.model, HIDDEN_MODELS)
+    # Get model ID for Kiro API (normalizes + resolves hidden models + optional
+    # family-based auto-fallback when model_cache is provided).
+    # Pass-through principle preserved: if the fallback can't help, we normalize
+    # and send to Kiro so Kiro stays the final arbiter.
+    model_id = get_model_id_for_kiro(request.model, HIDDEN_MODELS, cache=model_cache)
 
     logger.debug(
         f"Converting Anthropic request: model={request.model} -> {model_id}, "
